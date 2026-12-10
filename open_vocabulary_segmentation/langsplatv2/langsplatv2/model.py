@@ -6,7 +6,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from fvdb import GaussianSplat3d
+from fvdb_reality_capture import GaussianSplat3d
 import torch.cuda.nvtx as nvtx
 
 from .util import rgb_to_sh

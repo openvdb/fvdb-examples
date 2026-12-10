@@ -79,7 +79,7 @@ class LangSplatV2Dataset(SfmDataset):
         self.feature_level = feature_level
         self.clip_n_dims = clip_n_dims
         self._cache_features = cache_features
-        self._cache_images = cache_images
+        self._cache_sfm_items = cache_images
         self._features_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._images_cache: dict[int, dict] = {}
 
@@ -117,7 +117,7 @@ class LangSplatV2Dataset(SfmDataset):
                     self.feature_level,
                 )
 
-        if self._cache_images:
+        if self._cache_sfm_items:
             for idx in tqdm.tqdm(range(len(self)), desc="Warming up image cache"):
                 index = self._indices[idx]
                 if index not in self._images_cache:
@@ -174,12 +174,12 @@ class LangSplatV2Dataset(SfmDataset):
     def _get_sfm_item(self, idx: int) -> dict:
         """Get SfmDataset item, using cache if enabled."""
         index = self._indices[idx]
-        if self._cache_images and index in self._images_cache:
+        if self._cache_sfm_items and index in self._images_cache:
             return self._images_cache[index]
 
         sfm_item = super().__getitem__(idx)
 
-        if self._cache_images:
+        if self._cache_sfm_items:
             self._images_cache[index] = sfm_item
 
         return sfm_item
@@ -190,15 +190,19 @@ class LangSplatV2Dataset(SfmDataset):
 
         features, seg_map, _ = self.get_feature_data(index)
 
+        # SfmDataset yields CHW images (a tensor when cached, otherwise a NumPy array);
+        # the rest of this pipeline works on HWC.
+        image = torch.as_tensor(sfm_item["image"]).permute(1, 2, 0).contiguous()
+
         return LangSplatV2DataItem(
-            image=torch.from_numpy(sfm_item["image"]),
+            image=image,
             projection=sfm_item["projection"],
             camera_to_world=sfm_item["camera_to_world"],
             world_to_camera=sfm_item["world_to_camera"],
             features=features,
             seg_map=seg_map,
-            image_h=sfm_item["image"].shape[0],
-            image_w=sfm_item["image"].shape[1],
+            image_h=image.shape[0],
+            image_w=image.shape[1],
         )
 
 

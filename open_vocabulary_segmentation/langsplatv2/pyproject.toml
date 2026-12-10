@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 
 dependencies = [
-    "fvdb-reality-capture",
+    "fvdb-reality-capture>=0.7.0",
     "gdown",
     "matplotlib",
     "numpy",

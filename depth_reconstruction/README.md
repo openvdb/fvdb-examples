@@ -4,6 +4,12 @@ fVDB Depth Map Reconstruction
 This example shows how to reconstruct a mesh from a series of depth maps using fVDB's TSDF
 fusion implementation.
 
+To set up an environment with fVDB and the example's other dependencies, run
+```
+conda env create -f depth_reconstruction_environment.yml
+conda activate fvdb_depth_reconstruction
+```
+
 To run the example, first download some example data. Here we use a sequence from the SUN3D dataset
 published in ["3DMatch: Learning Local Geometric Descriptors from RGB-D Reconstructions" (Zeng et.al. 2017)](https://vision.princeton.edu/projects/2016/3DMatch/)
 ```

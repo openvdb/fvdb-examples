@@ -11,9 +11,13 @@ dependencies:
   - scikit-learn
   - matplotlib
   - gdown
-  - open-clip-torch
+  - open-clip-torch=3.2.0  # matches fvdb-reality-capture's pin
   - tyro
-  - sam2
   - segment-anything
-  - fvdb-core
-  - fvdb-reality-capture
+  - fvdb-core>=0.7.0
+  - pip
+  - pip:
+    # fvdb-reality-capture is not on conda-forge. It requires sam2 from PyPI: conda-forge's
+    # sam2 installs as the pip package "SAM-2", which pip doesn't count as sam2.
+    - fvdb-reality-capture>=0.7.0
+    - sam2

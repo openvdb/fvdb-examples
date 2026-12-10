@@ -315,9 +315,6 @@ class ComputeMultiScaleSAM2Masks(BaseTransform):
                     img = cv2.imread(image_path)
                     assert img is not None, f"Failed to load image {image_path}"
 
-                    # Undistort the image if the camera has distortion parameters
-                    img = image_meta.camera_metadata.undistort_image(img)
-
                     # Generate multi-scale masks
                     masks_dict = self._generate_multi_scale_masks(img)
 

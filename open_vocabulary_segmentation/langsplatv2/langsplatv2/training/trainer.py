@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import torch.cuda.nvtx as nvtx
 import tqdm
-from fvdb import GaussianSplat3d
+from fvdb_reality_capture import GaussianSplat3d
 from fvdb_reality_capture.sfm_scene import SfmScene
 
 from ..config import LangSplatV2ModelConfig, LangSplatV2TrainingConfig

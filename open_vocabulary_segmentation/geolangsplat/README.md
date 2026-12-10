@@ -49,7 +49,7 @@ views of the splat                             competition + cleanup  <--+
 ## Installation
 
 GeoLangSplat runs inside an existing **fVDB** environment with `torch`, `fvdb-core`, and
-`fvdb-reality-capture>=0.6` installed. It is light --> it adds only `numpy`, `pillow`,
+`fvdb-reality-capture>=0.7` installed. It is light --> it adds only `numpy`, `pillow`,
 `tyro`, and the `gls` command.
 
 1. **Install into your fVDB env:**
