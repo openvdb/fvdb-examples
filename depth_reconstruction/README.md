@@ -4,9 +4,10 @@ fVDB Depth Map Reconstruction
 This example shows how to reconstruct a mesh from a series of depth maps using fVDB's TSDF
 fusion implementation.
 
-The example needs `trimesh` to write the mesh:
+To set up an environment with fVDB and the example's other dependencies, run
 ```
-pip install trimesh
+conda env create -f depth_reconstruction_environment.yml
+conda activate fvdb_depth_reconstruction
 ```
 
 To run the example, first download some example data. Here we use a sequence from the SUN3D dataset

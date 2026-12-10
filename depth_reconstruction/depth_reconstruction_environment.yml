@@ -1,0 +1,14 @@
+name: fvdb_depth_reconstruction
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - fvdb-core>=0.7.0
+  - python
+  - pytorch-gpu  # version follows the fvdb-core build
+  - numpy
+  - opencv
+  - requests
+  - tqdm
+  - trimesh
+  - tyro
