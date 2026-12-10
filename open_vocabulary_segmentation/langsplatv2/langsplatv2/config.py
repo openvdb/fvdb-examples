@@ -16,6 +16,7 @@ from fvdb_reality_capture.transforms import (
     Identity,
     PercentileFilterPoints,
     TransformScene,
+    UndistortImages,
 )
 
 from .scene_transforms import (
@@ -271,6 +272,9 @@ class LangSplatV2PreprocessConfig:
                 rescaled_jpeg_quality=self.rescale_jpeg_quality,
             ),
             FilterImagesWithLowPoints(min_num_points=self.min_points_per_image),
+            # The splats are rendered with pinhole cameras, so masks and CLIP features must be
+            # computed on undistorted images. This does nothing if no camera has distortion.
+            UndistortImages(),
         ]
 
         if self.original_features_dir is not None:

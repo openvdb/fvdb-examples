@@ -79,7 +79,7 @@ class LangSplatV2Dataset(SfmDataset):
         self.feature_level = feature_level
         self.clip_n_dims = clip_n_dims
         self._cache_features = cache_features
-        self._cache_images = cache_images
+        self._cache_sfm_items = cache_images
         self._features_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._images_cache: dict[int, dict] = {}
 
@@ -117,7 +117,7 @@ class LangSplatV2Dataset(SfmDataset):
                     self.feature_level,
                 )
 
-        if self._cache_images:
+        if self._cache_sfm_items:
             for idx in tqdm.tqdm(range(len(self)), desc="Warming up image cache"):
                 index = self._indices[idx]
                 if index not in self._images_cache:
@@ -174,12 +174,12 @@ class LangSplatV2Dataset(SfmDataset):
     def _get_sfm_item(self, idx: int) -> dict:
         """Get SfmDataset item, using cache if enabled."""
         index = self._indices[idx]
-        if self._cache_images and index in self._images_cache:
+        if self._cache_sfm_items and index in self._images_cache:
             return self._images_cache[index]
 
         sfm_item = super().__getitem__(idx)
 
-        if self._cache_images:
+        if self._cache_sfm_items:
             self._images_cache[index] = sfm_item
 
         return sfm_item

@@ -260,9 +260,6 @@ class ComputeCLIPFeatures(BaseTransform):
                 img = cv2.imread(image_path)
                 assert img is not None, f"Failed to load image {image_path}"
 
-                # Undistort the image if the camera has distortion parameters
-                img = image_meta.camera_metadata.undistort_image(img)
-
                 img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
                 h, w = img.shape[:2]
 
