@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 import logging
 
-import point_cloud_utils as pcu
+import numpy as np
 import torch
 import torch.utils.data
 import tqdm
+import trimesh
 import tyro
 from sun_3d_dataset import Sun3dDataset
 
@@ -35,7 +36,6 @@ def reconstruct_mesh_from_depth_maps(
     Returns:
         mesh_vertices (np.ndarray): Vertices of the reconstructed mesh.
         mesh_faces (np.ndarray): Faces of the reconstructed mesh.
-        mesh_vertex_normals (np.ndarray): Normals of the reconstructed mesh vertices.
         mesh_colors (np.ndarray): Colors of the reconstructed mesh.
     """
     dataloader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=False, num_workers=2)
@@ -54,25 +54,26 @@ def reconstruct_mesh_from_depth_maps(
         # For each image and depth map in the dataset, get it's camera pose and integrate it into the grid.
         # This returns a new grid and updated tsdf, weights, and colors tensors.
         for i, data in enumerate(pbar):
-            rgb = data["rgb"].to(device=device, dtype=torch.uint8).squeeze(0)
-            depth = data["depth"].to(device=device, dtype=dtype).squeeze(0)
-            cam_to_world_matrix = data["cam_to_world_matrix"].to(device=device, dtype=dtype).squeeze(0)
-            projection_matrix = data["projection_matrix"].to(device=device, dtype=dtype).squeeze(0)
+            # The dataloader's batch dimension (of size 1) is kept: integration takes batches of images.
+            rgb = data["rgb"].to(device=device, dtype=torch.uint8)
+            depth = data["depth"].to(device=device, dtype=dtype)
+            cam_to_world_matrices = data["cam_to_world_matrix"].to(device=device, dtype=dtype)
+            projection_matrices = data["projection_matrix"].to(device=device, dtype=dtype)
 
-            cam_to_world_det = torch.linalg.det(cam_to_world_matrix.to(torch.float32))
+            cam_to_world_det = torch.linalg.det(cam_to_world_matrices[0].to(torch.float32))
             if cam_to_world_det < 1e-6 or cam_to_world_det.isnan().any() or cam_to_world_det.isinf().any():
                 logging.info(f"Skipping image {i} due to invalid camera pose.")
                 continue
 
             accum_grid, tsdf, weights, colors = accum_grid.integrate_tsdf_with_features(
                 truncation_distance=trunc_margin,
-                projection_matrix=projection_matrix,
-                cam_to_world_matrix=cam_to_world_matrix,
+                projection_matrices=projection_matrices,
+                cam_to_world_matrices=cam_to_world_matrices,
                 tsdf=tsdf,
                 features=colors,
                 weights=weights,
-                depth_image=depth,
-                feature_image=rgb,
+                depth_images=depth,
+                feature_images=rgb,
             )
             pbar.set_postfix({"accumulated_voxels": f"{accum_grid.num_voxels:,}"})
 
@@ -89,12 +90,13 @@ def reconstruct_mesh_from_depth_maps(
 
     # Extract a mesh from the accumulated grid using marching cubes.
     logging.info(f"Extracting mesh from the accumulated grid using marching cubes.")
-    vertices, faces, vertex_normals = new_grid.marching_cubes(filter_tsdf, 0.0)
+    # marching_cubes also returns per-vertex edge keys, which this example doesn't need.
+    vertices, faces, _ = new_grid.marching_cubes(filter_tsdf, 0.0)
     colors = new_grid.sample_trilinear(vertices, filter_colors.to(dtype)) / 255.0
     colors.clip_(min=0.0, max=1.0)
     logging.info(f"Mesh extraction complete. Got {vertices.shape[0]:,} Vertices, and {faces.shape[0]:,} Faces.")
 
-    return vertices.cpu().numpy(), faces.cpu().numpy(), vertex_normals.cpu().numpy(), colors.cpu().numpy()
+    return vertices.cpu().numpy(), faces.cpu().numpy(), colors.cpu().numpy()
 
 
 def main(data_path: str, voxel_size: float, output_path: str = "mesh.ply", device: str = "cuda"):
@@ -108,14 +110,24 @@ def main(data_path: str, voxel_size: float, output_path: str = "mesh.ply", devic
     if device == "cuda":
         device = "cuda:0"
 
-    v, f, n, c = reconstruct_mesh_from_depth_maps(
+    v, f, c = reconstruct_mesh_from_depth_maps(
         dataset=dataset,
         voxel_size=voxel_size,
         device=torch.device(device),
         dtype=torch.float16,
     )
     logging.info(f"Saving mesh to {output_path}")
-    pcu.save_mesh_vfnc(output_path, v, f, n, c)
+    mesh = trimesh.Trimesh(
+        vertices=v.astype(np.float64),
+        faces=f,
+        vertex_colors=np.round(c.astype(np.float32) * 255.0).astype(np.uint8),
+        process=False,
+    )
+    # fVDB's marching cubes winds faces toward negative TSDF values (behind the observed surface).
+    # Flip them so face and vertex normals point toward the cameras, out of the observed surface.
+    mesh.invert()
+    # Vertex normals are computed from the faces (area-weighted).
+    mesh.export(output_path, vertex_normal=True)
     logging.info("Done.")
 
 

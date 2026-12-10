@@ -4,9 +4,9 @@ fVDB Depth Map Reconstruction
 This example shows how to reconstruct a mesh from a series of depth maps using fVDB's TSDF
 fusion implementation.
 
-The example needs `point-cloud-utils` to write the mesh, which fVDB no longer installs for you:
+The example needs `trimesh` to write the mesh:
 ```
-pip install point-cloud-utils
+pip install trimesh
 ```
 
 To run the example, first download some example data. Here we use a sequence from the SUN3D dataset
