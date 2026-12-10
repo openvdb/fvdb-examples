@@ -6,7 +6,7 @@ from typing import Literal
 
 import torch
 import torch.nn.functional as F
-from fvdb import GaussianSplat3d
+from fvdb_reality_capture import GaussianSplat3d
 from fvdb_reality_capture.radiance_fields import GaussianSplatReconstruction
 from fvdb_reality_capture.sfm_scene import SfmScene
 

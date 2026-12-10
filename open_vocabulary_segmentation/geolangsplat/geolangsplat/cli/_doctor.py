@@ -74,7 +74,7 @@ class Doctor(BaseCommand):
         except Exception as e:
             hard_ok = False
             print(f"{_FAIL} fvdb_reality_capture.GaussianSplat3d import failed: {e}")
-            print("       install fvdb-reality-capture>=0.6 in the active env")
+            print("       install fvdb-reality-capture>=0.7 in the active env")
 
         # --- SAM3 -----------------------------------------------------------
         if importlib.util.find_spec("sam3") is not None:

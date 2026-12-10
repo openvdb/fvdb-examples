@@ -25,7 +25,7 @@ from pathlib import Path
 import igl
 import numpy as np
 import point_cloud_utils as pcu
-from fvdb import GaussianSplat3d
+from fvdb_reality_capture import GaussianSplat3d
 from scipy.spatial import cKDTree
 
 
