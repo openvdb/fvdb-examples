@@ -4,7 +4,7 @@ import cuml
 import cupy as cp
 import numpy as np
 import torch
-from fvdb import GaussianSplat3d
+from fvdb_reality_capture import GaussianSplat3d
 
 logger = logging.getLogger(__name__)
 

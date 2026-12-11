@@ -1,17 +1,16 @@
 # Copyright Contributors to the OpenVDB Project
 # SPDX-License-Identifier: Apache-2.0
 #
-"""Export instance segments from a trained GARfVDB segmentation checkpoint.
+"""Export instance segments from a GARfVDB bundle.
 
-Loads a Gaussian splat reconstruction and segmentation checkpoint, clusters
-per-Gaussian affinity features at a chosen scale, filters clusters, then writes
-``n`` segment ``.ply`` Gaussian splat scenes (one per selected cluster).
+Loads a ``.garfvdb`` bundle written by ``frgs segment-instances`` (or ``train_segmentation.py``),
+clusters per-Gaussian affinity features at a chosen scale, filters clusters, then writes ``n``
+segment ``.ply`` Gaussian splat scenes (one per selected cluster).
 
 Example::
 
     python extract_segments.py \\
-        -s garfvdb_logs/run/checkpoints/00036600/train_ckpt.pt \\
-        -r frgs_logs/safety_park_1/checkpoints/00024800/reconstruct_ckpt.pt \\
+        -s safety_park.garfvdb \\
         -o segments/ \\
         --n 5 \\
         --cluster-scale 0.1
@@ -26,49 +25,18 @@ from typing import Literal
 
 import numpy as np
 import torch
-from fvdb import GaussianSplat3d
+from fvdb_reality_capture import GaussianSplat3d
+from fvdb_reality_capture.instance_segmentation import GARfVDB
 from scipy.spatial import cKDTree
 
-from fvdb_reality_capture.tools import (
-    filter_splats_above_scale,
-    filter_splats_by_mean_percentile,
-    filter_splats_by_opacity_percentile,
+from garfvdb.splat_filters import (
+    above_scale_mask,
+    chain_masks,
+    mean_percentile_mask,
+    opacity_percentile_mask,
 )
-from garfvdb.training.segmentation import GaussianSplatScaleConditionedSegmentation
-from garfvdb.util import load_splats_from_file
 
 logger = logging.getLogger(__name__)
-
-
-def load_segmentation_runner_from_checkpoint(
-    checkpoint_path: Path,
-    gs_model: GaussianSplat3d,
-    gs_model_path: Path,
-    device: str | torch.device = "cuda",
-) -> GaussianSplatScaleConditionedSegmentation:
-    """
-    Restore a GARfVDB segmentation runner from a training checkpoint.
-
-    Args:
-        checkpoint_path (Path): Path to the segmentation checkpoint (``.pt`` / ``.pth``).
-        gs_model (GaussianSplat3d): Gaussian splat reconstruction to segment.
-        gs_model_path (Path): Path to the Gaussian splat reconstruction file.
-        device (str | torch.device): Torch device for loading weights and inference.
-
-    Returns:
-        GaussianSplatScaleConditionedSegmentation: Eval-only segmentation runner.
-    """
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    runner = GaussianSplatScaleConditionedSegmentation.from_state_dict(
-        state_dict=checkpoint,
-        gs_model=gs_model,
-        gs_model_path=gs_model_path,
-        device=device,
-        eval_only=True,
-    )
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return runner
 
 
 def _is_gpu_oom_error(exc: BaseException) -> bool:
@@ -186,7 +154,6 @@ def _filter_high_variance_clusters(
 def rip_segments(
     *,
     segmentation_path: Path,
-    reconstruction_path: Path,
     out_dir: Path,
     n: int,
     cluster_scale: float,
@@ -206,13 +173,12 @@ def rip_segments(
     """
     Cluster Gaussians at a chosen scale and export segment ``.ply`` Gaussian splat scenes.
 
-    Loads a reconstruction and GARfVDB segmentation checkpoint, optionally pre-filters splats,
-    computes affinity features at ``cluster_scale``, clusters them, filters clusters, then writes
-    up to ``n`` segment ``.ply`` files (one per selected cluster).
+    Loads a GARfVDB bundle, optionally pre-filters its Gaussians, computes affinity features at
+    ``cluster_scale``, clusters them, filters clusters, then writes up to ``n`` segment ``.ply``
+    files (one per selected cluster).
 
     Args:
-        segmentation_path (Path): GARfVDB segmentation checkpoint (``.pt`` / ``.pth``).
-        reconstruction_path (Path): Gaussian splat reconstruction (``.pt`` / ``.ply``).
+        segmentation_path (Path): GARfVDB bundle (a ``.garfvdb`` directory).
         out_dir (Path): Output directory for segment ``.ply`` files.
         n (int): Maximum number of segments to export.
         cluster_scale (float): Scale passed to affinity clustering (see ``cluster_scale_unit``).
@@ -242,36 +208,32 @@ def rip_segments(
     device_t = torch.device(device)
 
     if not segmentation_path.exists():
-        raise FileNotFoundError(f"Segmentation checkpoint not found: {segmentation_path}")
-    if not reconstruction_path.exists():
-        raise FileNotFoundError(f"Reconstruction checkpoint not found: {reconstruction_path}")
+        raise FileNotFoundError(f"GARfVDB bundle not found: {segmentation_path}")
     if n <= 0:
         raise ValueError(f"--n must be > 0, got {n}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Loading Gaussian splat model from %s", reconstruction_path)
-    gs_model, original_metadata = load_splats_from_file(reconstruction_path, device_t)
+    logger.info("Loading GARfVDB bundle from %s", segmentation_path)
+    bundle = GARfVDB.load(segmentation_path, device=device_t)
+    gs_model = bundle.gaussians
+    original_metadata = bundle.reconstruction_metadata
     logger.info("Loaded %s Gaussians (pre-filter)", f"{gs_model.num_gaussians:,}")
 
+    # The bundle's affinities cover all of its Gaussians, so filter with masks and apply the
+    # same mask to the affinity features below.
+    prefilters = []
     if min_splat_scale > 0:
-        gs_model = filter_splats_above_scale(gs_model, min_splat_scale)
+        prefilters.append(lambda splats: above_scale_mask(splats, min_splat_scale))
     if opacity_percentile > 0:
-        gs_model = filter_splats_by_opacity_percentile(gs_model, percentile=opacity_percentile)
+        prefilters.append(lambda splats: opacity_percentile_mask(splats, percentile=opacity_percentile))
     if mean_percentile:
-        gs_model = filter_splats_by_mean_percentile(gs_model, percentile=list(mean_percentile))
+        prefilters.append(lambda splats: mean_percentile_mask(splats, percentile=mean_percentile))
+    prefilter_mask = chain_masks(gs_model, prefilters)
+    gs_model = gs_model[prefilter_mask]
     logger.info("Remaining %s Gaussians (post-filter)", f"{gs_model.num_gaussians:,}")
 
-    runner = load_segmentation_runner_from_checkpoint(
-        checkpoint_path=segmentation_path,
-        gs_model=gs_model,
-        gs_model_path=reconstruction_path,
-        device=device_t,
-    )
-    gs_model = runner.gs_model
-    segmentation_model = runner.model
-
-    max_scale = float(segmentation_model.max_grouping_scale.item())
+    max_scale = bundle.max_grouping_scale
     if cluster_scale_unit == "fraction":
         scale_abs = float(cluster_scale) * max_scale
     else:
@@ -295,7 +257,7 @@ def rip_segments(
             f"{clustering_gs_model.num_gaussians:,}",
         )
 
-    mask_features = segmentation_model.get_gaussian_affinity_output(scale_abs)
+    mask_features = bundle.gaussian_affinities(scale_abs)[prefilter_mask]
     if subsample_mask is not None:
         mask_features = mask_features[subsample_mask]
 
@@ -388,8 +350,7 @@ def rip_segments(
                 "coherence": coherence,
                 "num_gaussians": int(splat.num_gaussians),
                 "scale_abs": scale_abs,
-                "segmentation_ckpt": str(segmentation_path),
-                "reconstruction": str(reconstruction_path),
+                "garfvdb_bundle": str(segmentation_path),
             }
         )
 
@@ -409,14 +370,7 @@ def main() -> None:
         "--segmentation-path",
         type=Path,
         required=True,
-        help="GARfVDB segmentation checkpoint (.pt / .pth)",
-    )
-    parser.add_argument(
-        "-r",
-        "--reconstruction-path",
-        type=Path,
-        required=True,
-        help="Gaussian splat reconstruction (.pt / .ply)",
+        help="GARfVDB bundle (.garfvdb directory)",
     )
     parser.add_argument(
         "-o",
@@ -501,7 +455,6 @@ def main() -> None:
 
     rip_segments(
         segmentation_path=args.segmentation_path,
-        reconstruction_path=args.reconstruction_path,
         out_dir=args.out_dir,
         n=args.n,
         cluster_scale=args.cluster_scale,

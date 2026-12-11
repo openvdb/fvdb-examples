@@ -6,7 +6,8 @@ Batch processing script for NVOS dataset evaluation.
 
 This script runs the full GARfVDB pipeline on all NVOS scenes:
 1. Reconstructs Gaussian splats from colmap data
-2. Trains segmentation models on the reconstructions
+2. Trains GARfVDB feature fields on the reconstructions with fvdb-reality-capture and saves
+   them as ``segmentations/<scene>.garfvdb`` bundles for ``eval_nvos.py``
 
 Usage:
     python run_nvos_pipeline.py --dataset-root /media/datasets/segmentation_evaluation/nvos/scenes
@@ -25,7 +26,16 @@ from typing import Literal
 
 import fvdb.viz as fviz
 import numpy as np
-import torch
+from fvdb_reality_capture import CameraModel
+from fvdb_reality_capture.instance_segmentation import (
+    GARfVDBTrainer,
+    GARfVDBTrainingConfig,
+    GARfVDBTransformConfig,
+)
+from fvdb_reality_capture.instance_segmentation.training.segmentation_writer import (
+    GARfVDBWriter,
+    GARfVDBWriterConfig,
+)
 from fvdb_reality_capture.radiance_fields import (
     GaussianSplatOptimizerConfig,
     GaussianSplatOptimizerMCMCConfig,
@@ -33,26 +43,17 @@ from fvdb_reality_capture.radiance_fields import (
     GaussianSplatReconstructionConfig,
     GaussianSplatReconstructionWriter,
     GaussianSplatReconstructionWriterConfig,
+    load_splats_from_file,
 )
-from fvdb_reality_capture.sfm_scene import SfmScene
+from fvdb_reality_capture.sfm_scene import SfmCameraMetadata, SfmPosedImageMetadata, SfmScene
 from fvdb_reality_capture.transforms import (
     Compose,
     CropSceneToPoints,
     DownsampleImages,
     FilterImagesWithLowPoints,
-    Identity,
     NormalizeScene,
     PercentileFilterPoints,
-    TransformScene,
 )
-from garfvdb.config import GaussianSplatSegmentationTrainingConfig
-from garfvdb.scene_transforms import ComputeImageSegmentationMasksWithScales
-from garfvdb.training.segmentation import GaussianSplatScaleConditionedSegmentation
-from garfvdb.training.segmentation_writer import (
-    GaussianSplatSegmentationWriter,
-    GaussianSplatSegmentationWriterConfig,
-)
-from garfvdb.util import load_splats_from_file
 
 # NVOS ground truth mask images that should be excluded from training
 # Maps: scene_dir_name -> gt_mask_image_filename (without extension)
@@ -154,8 +155,8 @@ def fix_camera_metadata_from_images(sfm_scene: SfmScene, logger: logging.Logger 
                 fy=old_cam.fy,
                 cx=new_cx,
                 cy=new_cy,
-                camera_type=old_cam.camera_type,
-                distortion_parameters=old_cam.distortion_parameters,
+                camera_model=old_cam.camera_model,
+                distortion_coeffs=old_cam.distortion_coeffs,
             )
 
             # Use image_id as camera_id since each image may have different adjustments
@@ -199,6 +200,74 @@ def fix_camera_metadata_from_images(sfm_scene: SfmScene, logger: logging.Logger 
         if logger:
             logger.info("All camera metadata already matches actual image dimensions")
         return sfm_scene
+
+
+def use_pinhole_cameras(sfm_scene: SfmScene, logger: logging.Logger | None = None) -> SfmScene:
+    """
+    Drop the cameras' lens distortion and treat them as pinhole cameras.
+
+    The NVOS scenes' COLMAP cameras carry a small radial distortion term (k1 of about 0.01 to 0.04),
+    but the NVOS masks and input points are defined on the original images. fvdb-reality-capture
+    0.5 and later project distorted cameras with the unscented transform, which does not
+    accumulate the 2D gradients that Gaussian refinement uses, so reconstructions never densify.
+    Treating the cameras as pinhole keeps the original image pixels and densifies normally. It
+    matches fvdb-reality-capture 0.4, which ignored distortion.
+    """
+    distorted = [cam_id for cam_id, cam in sfm_scene.cameras.items() if cam.camera_model != CameraModel.PINHOLE]
+    if not distorted:
+        return sfm_scene
+    if logger:
+        logger.info(f"Treating {len(distorted)} distorted camera(s) as pinhole cameras")
+
+    new_cameras = {
+        cam_id: SfmCameraMetadata(
+            img_width=cam.width,
+            img_height=cam.height,
+            fx=cam.fx,
+            fy=cam.fy,
+            cx=cam.cx,
+            cy=cam.cy,
+            camera_model=CameraModel.PINHOLE,
+            distortion_coeffs=np.zeros((0,), dtype=np.float32),
+        )
+        for cam_id, cam in sfm_scene.cameras.items()
+    }
+    new_images = [
+        SfmPosedImageMetadata(
+            world_to_camera_matrix=img.world_to_camera_matrix,
+            camera_to_world_matrix=img.camera_to_world_matrix,
+            camera_metadata=new_cameras[img.camera_id],
+            camera_id=img.camera_id,
+            image_path=img.image_path,
+            mask_path=img.mask_path,
+            point_indices=img.point_indices,
+            image_id=img.image_id,
+        )
+        for img in sfm_scene.images
+    ]
+    return SfmScene(
+        cameras=new_cameras,
+        images=new_images,
+        points=sfm_scene.points,
+        points_err=sfm_scene.points_err,
+        points_rgb=sfm_scene.points_rgb,
+        scene_bbox=sfm_scene.scene_bbox,
+        transformation_matrix=sfm_scene.transformation_matrix,
+        cache=sfm_scene.cache,
+    )
+
+
+def load_nvos_scene(scene_path: pathlib.Path, config: "PipelineConfig", logger: logging.Logger) -> SfmScene:
+    """Load an NVOS COLMAP scene with camera metadata that matches the images on disk."""
+    sfm_scene = SfmScene.from_colmap(scene_path)
+    logger.info(f"Loaded scene with {sfm_scene.num_images} images and {len(sfm_scene.points)} points")
+
+    # Fix camera metadata to match actual image dimensions (important for undistorted images
+    # where the undistortion process may have changed the image size)
+    sfm_scene = fix_camera_metadata_from_images(sfm_scene, logger)
+    if config.pinhole_cameras:
+        sfm_scene = use_pinhole_cameras(sfm_scene, logger)
+    return sfm_scene
 
 
 @dataclass
@@ -265,6 +334,7 @@ class PipelineConfig:
     skip_existing_reconstruction: bool = True
     skip_existing_segmentation: bool = True
     segmentation_only: bool = False  # Skip reconstruction, use existing PLY files
+    pinhole_cameras: bool = True  # Ignore the scenes' lens distortion (see use_pinhole_cameras)
 
     # Viewer settings
     viewer_port: int = 8080
@@ -311,13 +381,7 @@ def run_reconstruction(
     logger.info(f"Loading scene from {scene_path}")
 
     try:
-        # Load the SfM scene (colmap format)
-        sfm_scene = SfmScene.from_colmap(scene_path)
-        logger.info(f"Loaded scene with {sfm_scene.num_images} images and {len(sfm_scene.points)} points")
-
-        # Fix camera metadata to match actual image dimensions (important for undistorted images
-        # where the undistortion process may have changed the image size)
-        sfm_scene = fix_camera_metadata_from_images(sfm_scene, logger)
+        sfm_scene = load_nvos_scene(scene_path, config, logger)
 
         # Apply scene transforms
         scene_transform = config.reconstruction.build_scene_transform()
@@ -410,12 +474,12 @@ def run_segmentation_training(
     exclude_images: list[str] | None = None,
 ) -> bool:
     """
-    Run segmentation training on a reconstructed scene.
+    Train a GARfVDB feature field on a reconstructed scene and save it as a ``.garfvdb`` bundle.
 
     Args:
         scene_path: Path to the colmap scene directory.
         reconstruction_path: Path to the reconstruction PLY file.
-        output_path: Path to save the segmentation checkpoint.
+        output_path: Path of the ``.garfvdb`` bundle to write.
         log_path: Path for segmentation training logs.
         config: Pipeline configuration.
         logger: Logger instance.
@@ -425,98 +489,67 @@ def run_segmentation_training(
     Returns:
         True if training succeeded, False otherwise.
     """
-    logger.info(f"Loading reconstruction from {reconstruction_path}")
+    if output_path.exists():
+        logger.error(f"GARfVDB bundle already exists: {output_path}. Remove it to retrain.")
+        return False
 
     try:
-        # Load the GaussianSplat3D model
+        # Vulkan must be initialized before any CUDA payloads (the Gaussian model) are loaded
+        enable_viewer = config.update_viz_every > 0
+        if enable_viewer:
+            logger.info(f"Starting viewer server on {config.viewer_ip}:{config.viewer_port}")
+            fviz.init(ip_address=config.viewer_ip, port=config.viewer_port, verbose=config.verbose)
+
+        logger.info(f"Loading reconstruction from {reconstruction_path}")
         gs_model, metadata = load_splats_from_file(reconstruction_path, config.device)
-        normalization_transform = metadata.get("normalization_transform", None)
         logger.info(f"Loaded Gaussian splat with {gs_model.num_gaussians} gaussians")
 
-        # Load the SfM scene
-        sfm_scene = SfmScene.from_colmap(scene_path)
-        logger.info(f"Loaded scene with {sfm_scene.num_images} images")
+        sfm_scene = load_nvos_scene(scene_path, config, logger)
 
-        # Fix camera metadata to match actual image dimensions (important for undistorted images)
-        sfm_scene = fix_camera_metadata_from_images(sfm_scene, logger)
-
-        # Get image INDICES to exclude BEFORE transforms (we need positional indices for cache consistency)
-        # The mask cache uses positional indices, so we track indices not IDs
-        exclude_image_indices = []
+        # Image IDs survive the scene transforms, so look the excluded images up by ID
+        exclude_image_ids = set()
         if exclude_images:
-            # Create a case-insensitive lookup set
             exclude_names_lower = {name.lower() for name in exclude_images}
-            for i, img_meta in enumerate(sfm_scene.images):
+            for img_meta in sfm_scene.images:
                 img_filename = pathlib.Path(img_meta.image_path).stem
                 if img_filename.lower() in exclude_names_lower:
-                    exclude_image_indices.append(i)
-                    logger.info(f"Will exclude image '{img_filename}' (index={i}) from training")
+                    exclude_image_ids.add(img_meta.image_id)
+                    logger.info(f"Will exclude image '{img_filename}' (id={img_meta.image_id}) from training")
 
-        # Configure scene transforms for segmentation
-        seg_transforms = [
-            (
-                TransformScene(normalization_transform.cpu().numpy())
-                if normalization_transform is not None
-                else Identity()
-            ),
-            PercentileFilterPoints(
-                percentile_min=np.full((3,), config.reconstruction.points_percentile_filter),
-                percentile_max=np.full((3,), 100.0 - config.reconstruction.points_percentile_filter),
-            ),
-            DownsampleImages(
-                image_downsample_factor=config.segmentation.image_downsample_factor,
-                rescaled_jpeg_quality=config.reconstruction.rescale_jpeg_quality,
-            ),
-            FilterImagesWithLowPoints(min_num_points=config.reconstruction.min_points_per_image),
-            ComputeImageSegmentationMasksWithScales(
-                gs3d=gs_model,
-                checkpoint="large",
-                points_per_side=40,
-                pred_iou_thresh=0.80,
-                stability_score_thresh=0.80,
-                device=config.device,
-            ),
-        ]
-        scene_transform = Compose(*seg_transforms)
-
-        # Apply transforms
-        sfm_scene = scene_transform(sfm_scene)
+        # Same transforms as `frgs segment-instances`: align to the reconstruction (normalization
+        # and refined camera poses), filter, downsample, undistort, then generate SAM2 masks.
+        transform_config = GARfVDBTransformConfig(
+            image_downsample_factor=config.segmentation.image_downsample_factor,
+            rescale_jpeg_quality=config.reconstruction.rescale_jpeg_quality,
+            points_percentile_filter=config.reconstruction.points_percentile_filter,
+            min_points_per_image=config.reconstruction.min_points_per_image,
+        )
+        sfm_scene = transform_config.build_scene_transforms(
+            gs_model,
+            metadata.get("normalization_transform"),
+            reconstruction_camera_to_world_matrices=metadata.get("camera_to_world_matrices"),
+            reconstruction_image_ids=metadata.get("image_ids"),
+            device=config.device,
+        )(sfm_scene)
         logger.info(f"After transforms: {sfm_scene.num_images} images")
 
-        # Note: We don't filter the scene here. Instead, we pass exclude_image_indices
-        # to the runner so mask cache indices remain consistent.
+        # The trainer still uses excluded images for scale statistics but never trains on them
+        exclude_image_indices = [i for i, img in enumerate(sfm_scene.images) if img.image_id in exclude_image_ids]
 
-        # Configure segmentation training
-        seg_config = GaussianSplatSegmentationTrainingConfig(
+        seg_config = GARfVDBTrainingConfig(
             max_epochs=config.segmentation.max_epochs,
             batch_size=config.segmentation.batch_size,
             sample_pixels_per_image=config.segmentation.sample_pixels_per_image,
             eval_at_percent=config.segmentation.eval_at_percent,
             save_at_percent=[100],
         )
-
-        # Configure writer
-        writer_config = GaussianSplatSegmentationWriterConfig(
-            save_checkpoints=True,
-            save_images=False,
-            save_metrics=True,
-        )
-        writer = GaussianSplatSegmentationWriter(
+        writer = GARfVDBWriter(
             run_name=scene_path.name,
             save_path=log_path,
-            config=writer_config,
+            config=GARfVDBWriterConfig(save_checkpoints=True, save_images=False, save_metrics=True),
             exist_ok=True,
         )
-
-        # Set up visualization if enabled
-        viewer_update_interval = -1
-        if config.update_viz_every > 0:
-            logger.info(f"Starting viewer server on {config.viewer_ip}:{config.viewer_port}")
-            fviz.init(ip_address=config.viewer_ip, port=config.viewer_port, verbose=config.verbose)
-            viewer_update_interval = int(config.update_viz_every)
-
-        # Create segmentation runner
-        runner = GaussianSplatScaleConditionedSegmentation.new(
+        trainer = GARfVDBTrainer.new(
             sfm_scene=sfm_scene,
             gs_model=gs_model,
             gs_model_path=reconstruction_path,
@@ -524,23 +557,20 @@ def run_segmentation_training(
             config=seg_config,
             device=config.device,
             use_every_n_as_val=config.segmentation.use_every_n_as_val,
-            exclude_indices=exclude_image_indices if exclude_image_indices else None,
-            viewer_update_interval_epochs=viewer_update_interval,
+            exclude_indices=exclude_image_indices or None,
+            viewer_update_interval_epochs=int(config.update_viz_every) if enable_viewer else -1,
             log_interval_steps=config.segmentation.log_every,
+            reconstruction_metadata=metadata,
+            enable_viewer=enable_viewer,
         )
 
-        # Run training
         logger.info("Starting segmentation training...")
-        if viewer_update_interval > 0:
+        if enable_viewer:
             logger.info(f"Viewer running at http://{config.viewer_ip}:{config.viewer_port}")
-            logger.info(f"Visualization updates every {viewer_update_interval} epoch(s)")
-            fviz.show()
-        runner.train()
+        trainer.train()
 
-        # Save final checkpoint
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(runner.state_dict(), output_path)
-        logger.info(f"Saved segmentation checkpoint to {output_path}")
+        trainer.to_product().save(output_path)
+        logger.info(f"Saved GARfVDB bundle to {output_path}")
 
         return True
 
@@ -596,7 +626,7 @@ def run_pipeline(config: PipelineConfig, scene_filter: list[str] | None = None):
 
         # Define output paths
         ply_path = reconstructions_dir / f"{scene_name}.ply"
-        seg_checkpoint_path = segmentations_dir / f"{scene_name}_segmentation.pt"
+        seg_checkpoint_path = segmentations_dir / f"{scene_name}.garfvdb"
 
         # Step 1: Reconstruction
         if config.segmentation_only:
@@ -710,6 +740,12 @@ def main():
         "Forces segmentation to run even if checkpoint exists.",
     )
     parser.add_argument(
+        "--no-pinhole-cameras",
+        action="store_true",
+        help="Keep the scenes' lens distortion. By default the cameras are treated as pinhole, because "
+        "fvdb-reality-capture does not densify reconstructions of distorted cameras.",
+    )
+    parser.add_argument(
         "--rerun-segmentation",
         action="store_true",
         help="Re-run segmentation even if checkpoint exists (but still skip reconstruction if PLY exists)",
@@ -820,6 +856,7 @@ def main():
         skip_existing_reconstruction=skip_all,
         skip_existing_segmentation=skip_all and not args.rerun_segmentation,
         segmentation_only=args.segmentation_only,
+        pinhole_cameras=not args.no_pinhole_cameras,
         viewer_port=args.viewer_port,
         viewer_ip=args.viewer_ip,
         update_viz_every=args.update_viz_every,

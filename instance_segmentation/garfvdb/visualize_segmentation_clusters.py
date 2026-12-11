@@ -11,79 +11,34 @@ import fvdb.viz as fviz
 import numpy as np
 import torch
 import tyro
-from fvdb import GaussianSplat3d
 from fvdb.types import to_Mat33fBatch, to_Mat44fBatch, to_Vec2iBatch
-from fvdb_reality_capture.tools import (
-    filter_splats_above_scale,
-    filter_splats_by_mean_percentile,
-    filter_splats_by_opacity_percentile,
-)
+from fvdb_reality_capture import gaussian_splat_to_view_data
+from fvdb_reality_capture.instance_segmentation import GARfVDB
 from garfvdb.evaluation.clustering import (
     compute_cluster_labels,
     split_gaussians_into_clusters,
 )
-from garfvdb.training.segmentation import GaussianSplatScaleConditionedSegmentation
-from garfvdb.util import load_splats_from_file
+from garfvdb.splat_filters import (
+    above_scale_mask,
+    chain_masks,
+    mean_percentile_mask,
+    opacity_percentile_mask,
+)
 from tyro.conf import arg
-
-
-def load_segmentation_runner_from_checkpoint(
-    checkpoint_path: pathlib.Path,
-    gs_model: GaussianSplat3d,
-    gs_model_path: pathlib.Path,
-    device: str | torch.device = "cuda",
-) -> GaussianSplatScaleConditionedSegmentation:
-    """Load a segmentation runner from a checkpoint file.
-
-    Restores the complete training state including the transformed SfmScene
-    (with correct scale statistics), the GARfVDB segmentation model, and
-    the GaussianSplat3d model.
-
-    Args:
-        checkpoint_path: Path to the segmentation checkpoint (.pt or .pth).
-        gs_model: GaussianSplat3d model for the scene.
-        gs_model_path: Path to the GaussianSplat3d model file.
-        device: Device to load the model onto.
-
-    Returns:
-        Loaded runner with access to ``model``, ``gs_model``, ``sfm_scene``,
-        and ``config`` attributes.
-    """
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-
-    runner = GaussianSplatScaleConditionedSegmentation.from_state_dict(
-        state_dict=checkpoint,
-        gs_model=gs_model,
-        gs_model_path=gs_model_path,
-        device=device,
-        eval_only=True,
-    )
-
-    torch.cuda.empty_cache()
-
-    return runner
 
 
 @dataclass
 class ViewCheckpoint:
-    """Interactive viewer for GARfVDB segmentation models.
-
-    Launches a 3D viewer displaying the Gaussian splat radiance field with a
-    live segmentation mask overlay that updates as the camera moves.
+    """Cluster a GARfVDB bundle's Gaussians at one scale and show each cluster in the viewer.
 
     Example:
-        View a trained segmentation model::
+        View the clusters of a trained GARfVDB bundle::
 
-            python visualize_segmentation_clusters.py \\
-                --segmentation-path ./segmentation_checkpoint.pt \\
-                --reconstruction-path ./gsplat_checkpoint.ply
+            python visualize_segmentation_clusters.py --segmentation-path ./safety_park.garfvdb
     """
 
     segmentation_path: Annotated[pathlib.Path, arg(aliases=["-s"])]
-    """Path to the GARfVDB segmentation checkpoint (.pt or .pth)."""
-
-    reconstruction_path: Annotated[pathlib.Path, arg(aliases=["-r"])]
-    """Path to the Gaussian splat reconstruction checkpoint."""
+    """Path to the GARfVDB bundle (a ``.garfvdb`` directory)."""
 
     viewer_port: Annotated[int, arg(aliases=["-p"])] = 8080
     """Port to expose the viewer server on."""
@@ -115,37 +70,32 @@ class ViewCheckpoint:
 
         device = torch.device(self.device)
 
-        # Validate segmentation checkpoint path
         if not self.segmentation_path.exists():
-            raise FileNotFoundError(f"Segmentation checkpoint {self.segmentation_path} does not exist.")
+            raise FileNotFoundError(f"GARfVDB bundle {self.segmentation_path} does not exist.")
+        logger.info(f"Loading GARfVDB bundle from {self.segmentation_path}")
+        bundle = GARfVDB.load(self.segmentation_path, device=device)
+        metadata = bundle.reconstruction_metadata
+        max_scale = bundle.max_grouping_scale
 
-        # Load GS model
-        if not self.reconstruction_path.exists():
-            raise FileNotFoundError(f"Reconstruction checkpoint {self.reconstruction_path} does not exist.")
-        logger.info(f"Loading Gaussian splat model from {self.reconstruction_path}")
-        gs_model, metadata = load_splats_from_file(self.reconstruction_path, device)
-
-        # Filter GS model
-        gs_model = filter_splats_above_scale(gs_model, 0.1)
-        gs_model = filter_splats_by_opacity_percentile(gs_model, percentile=0.85)
-        gs_model = filter_splats_by_mean_percentile(gs_model, percentile=[0.96, 0.96, 0.96, 0.96, 0.98, 0.99])
-        runner = load_segmentation_runner_from_checkpoint(
-            checkpoint_path=self.segmentation_path,
-            gs_model=gs_model,
-            gs_model_path=self.reconstruction_path,
-            device=device,
+        # Drop large, faint and outlying Gaussians before clustering. Filter with a mask so the
+        # same rows can be dropped from the affinity features.
+        keep = chain_masks(
+            bundle.gaussians,
+            [
+                lambda splats: above_scale_mask(splats, 0.1),
+                lambda splats: opacity_percentile_mask(splats, percentile=0.85),
+                lambda splats: mean_percentile_mask(splats, percentile=[0.96, 0.96, 0.96, 0.96, 0.98, 0.99]),
+            ],
         )
-
-        gs_model = runner.gs_model
-        segmentation_model = runner.model
+        gs_model = bundle.gaussians[keep]
 
         logger.info(f"Loaded {gs_model.num_gaussians:,} Gaussians")
-        logger.info(f"Segmentation model max scale: {segmentation_model.max_grouping_scale:.4f}")
+        logger.info(f"Segmentation model max scale: {max_scale:.4f}")
 
         ## Segmentation and Clustering
         # Query per-gaussian features at a given scale
-        scale = self.scale * float(segmentation_model.max_grouping_scale.item())
-        mask_features_output = segmentation_model.get_gaussian_affinity_output(scale)  # [N, 256]
+        scale = self.scale * max_scale
+        mask_features_output = bundle.gaussian_affinities(scale)[keep]  # [N, 256]
 
         # Perform clustering
         cluster_labels, cluster_probs = compute_cluster_labels(mask_features_output, device=device)
@@ -202,7 +152,7 @@ class ViewCheckpoint:
         # Add the Gaussian splat models to the scene, sort by coherence
         sorted_clusters = sorted(cluster_splats.items(), key=lambda x: cluster_coherence[x[0]])
         for cluster_id, splat in sorted_clusters:
-            viz_scene.add_gaussian_splat_3d(f"Cluster {cluster_id}", splat)
+            viz_scene.add_gaussian_splat_3d(f"Cluster {cluster_id}", gaussian_splat_to_view_data(splat))
 
         # Set initial camera position
         scene_centroid = gs_model.means.mean(dim=0).cpu().numpy()
@@ -240,7 +190,7 @@ class ViewCheckpoint:
         logger.info(f"Open your browser to http://{self.viewer_ip_address}:{self.viewer_port}")
         logger.info("")
         logger.info("Segmentation settings:")
-        logger.info(f"  - Scale: {scale:.4f} (max: {segmentation_model.max_grouping_scale:.4f})")
+        logger.info(f"  - Scale: {scale:.4f} (max: {max_scale:.4f})")
 
         logger.info("=" * 60)
 
