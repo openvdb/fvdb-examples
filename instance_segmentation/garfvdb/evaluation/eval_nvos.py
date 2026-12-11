@@ -5,7 +5,7 @@
 Evaluation script for NVOS dataset segmentation performance.
 
 This script evaluates trained GARfVDB segmentation models on the NVOS dataset by:
-1. Loading trained segmentation checkpoints
+1. Loading trained GARfVDB bundles (``segmentations/<scene>.garfvdb`` under the results root)
 2. Finding the reference image (scribble) and test image (mask) pairs
 3. Mining masks at different scales (similar to GARField completeness evaluation)
 4. Computing mIoU between predicted and ground truth masks
@@ -87,7 +87,6 @@ import argparse
 import json
 import logging
 import pathlib
-import sys
 from dataclasses import dataclass, field
 from typing import Literal, Tuple
 
@@ -98,14 +97,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import tqdm
-from fvdb_reality_capture.sfm_scene import SfmScene
-
-# Add parent directory to path to import garfvdb modules
-sys.path.insert(0, str(pathlib.Path(__file__).parent.parent))
-
-from garfvdb.training.dataset import GARfVDBInput
-from garfvdb.training.segmentation import GaussianSplatScaleConditionedSegmentation
-from garfvdb.util import load_splats_from_file
+from fvdb_reality_capture.instance_segmentation import GARfVDB
+from fvdb_reality_capture.sfm_scene import SfmPosedImageMetadata, SfmScene
 
 matplotlib.use("Agg")  # Use non-interactive backend
 
@@ -441,132 +434,79 @@ def get_input_points_from_file(
     return result
 
 
-def load_segmentation_runner(
-    segmentation_path: pathlib.Path,
-    reconstruction_path: pathlib.Path,
-    device: torch.device,
-    logger: logging.Logger,
-) -> GaussianSplatScaleConditionedSegmentation:
-    """
-    Load a trained segmentation runner from checkpoint.
-
-    The runner contains the model, GS model, and the SfmScene with correct transforms.
-
-    Args:
-        segmentation_path: Path to the segmentation checkpoint
-        reconstruction_path: Path to the Gaussian splat PLY file
-        device: Device to load the model on
-        logger: Logger instance
-
-    Returns:
-        GaussianSplatScaleConditionedSegmentation runner
-    """
-    # Load the GS model
-    gs_model, metadata = load_splats_from_file(reconstruction_path, device)
-    logger.info(f"Loaded Gaussian splat with {gs_model.num_gaussians} gaussians")
-
-    # Load the segmentation checkpoint
-    checkpoint = torch.load(segmentation_path, map_location=device, weights_only=False)
-
-    runner = GaussianSplatScaleConditionedSegmentation.from_state_dict(
-        state_dict=checkpoint,
-        gs_model=gs_model,
-        gs_model_path=reconstruction_path,
-        device=device,
-        eval_only=True,
-    )
-
-    logger.info(f"Loaded segmentation model with max scale {runner.model.max_grouping_scale:.4f}")
-    logger.info(f"Restored SfmScene with {runner.sfm_scene.num_images} images")
-
-    return runner
-
-
-def get_image_id_from_original_scene(
-    scene_path: pathlib.Path,
+def find_original_image(
+    original_scene: SfmScene,
     image_name: str,
     logger: logging.Logger,
-) -> int | None:
+) -> SfmPosedImageMetadata | None:
     """
-    Load the original COLMAP scene to find the image_id for a given image filename.
+    Find an image in the original COLMAP scene by filename (without extension, case-insensitive).
 
-    Since transformed scenes rename images (e.g., to 'image_0000'), we need to
-    look at the original scene to find the mapping from filename to image_id.
-
-    Args:
-        scene_path: Path to the COLMAP scene directory
-        image_name: Name of the image file (without extension)
-        logger: Logger instance
-
-    Returns:
-        The image_id if found, None otherwise
+    The image's ``image_id`` matches the ``image_ids`` saved in the reconstruction metadata.
     """
-    original_scene = SfmScene.from_colmap(scene_path)
-
     for img_meta in original_scene.images:
-        img_filename = pathlib.Path(img_meta.image_path).stem
-        if img_filename.lower() == image_name.lower():
+        if pathlib.Path(img_meta.image_path).stem.lower() == image_name.lower():
             logger.debug(f"Found image_id {img_meta.image_id} for {image_name}")
-            return img_meta.image_id
+            return img_meta
 
     logger.warning(f"Image {image_name} not found in original scene")
     return None
 
 
-def find_camera_for_image_by_id(
-    sfm_scene: SfmScene,
+def camera_from_reconstruction_metadata(
+    metadata: dict,
     image_id: int,
+    width: int,
+    height: int,
     logger: logging.Logger,
 ) -> Tuple[torch.Tensor, torch.Tensor, int, int] | None:
     """
-    Find camera intrinsics and extrinsics for a specific image by its image_id.
+    Get a camera for an image from the reconstruction metadata stored in a GARfVDB bundle.
+
+    The metadata holds the reconstruction's training cameras in the normalized scene frame that
+    the Gaussians and the GARfVDB feature field use. The intrinsics are rescaled from the
+    reconstruction's image size to ``width`` x ``height``.
 
     Args:
-        sfm_scene: The SfmScene (already transformed/normalized)
-        image_id: The unique image ID (preserved across transforms)
+        metadata: ``GARfVDB.reconstruction_metadata``
+        image_id: The image's SfM ``image_id``
+        width: Width to render at
+        height: Height to render at
         logger: Logger instance
 
     Returns:
-        Tuple of (camera_to_world, projection_matrix, image_height, image_width) or None if not found
+        Tuple of (camera_to_world, projection_matrix, image_height, image_width) or None if the
+        reconstruction did not train on this image.
     """
-    for img_meta in sfm_scene.images:
-        if img_meta.image_id == image_id:
-            c2w = torch.from_numpy(img_meta.camera_to_world_matrix).float()
-            K = torch.from_numpy(img_meta.camera_metadata.projection_matrix).float()
-            h = img_meta.camera_metadata.height
-            w = img_meta.camera_metadata.width
-            logger.debug(f"Found camera for image_id {image_id}: {w}x{h}")
-            return c2w, K, h, w
+    image_ids = metadata.get("image_ids")
+    if image_ids is None:
+        raise ValueError("Reconstruction metadata has no image_ids; re-run the reconstruction with fvdb-reality-capture 0.7")
+    matches = (torch.as_tensor(image_ids).cpu().to(torch.int64) == image_id).nonzero().flatten()
+    if matches.numel() == 0:
+        logger.warning(f"Image with id {image_id} is not among the reconstruction's training cameras")
+        return None
+    index = int(matches[0])
 
-    logger.warning(f"Image with id {image_id} not found in transformed scene")
-    return None
+    c2w = torch.as_tensor(metadata["camera_to_world_matrices"][index]).detach().cpu().float()
+    K = torch.as_tensor(metadata["projection_matrices"][index]).detach().cpu().float().clone()
+    recon_h, recon_w = (int(x) for x in torch.as_tensor(metadata["image_sizes"][index]).tolist())
+
+    # Same rescaling as SfmCameraMetadata.resize
+    K[0, 0] *= width / recon_w
+    K[0, 2] *= width / recon_w
+    K[1, 1] *= height / recon_h
+    K[1, 2] *= height / recon_h
+    logger.debug(f"Camera for image_id {image_id}: {recon_w}x{recon_h} in reconstruction, rendering {width}x{height}")
+    return c2w, K, height, width
 
 
-def load_scene_image_by_id(
-    sfm_scene: SfmScene,
-    image_id: int,
-    scene_path: pathlib.Path,
-    logger: logging.Logger,
-) -> tuple[np.ndarray | None, pathlib.Path | None]:
-    """
-    Load an image from the transformed scene by image_id.
-
-    This uses the image_path stored in the SfmScene, which remains valid even if
-    images were renamed (e.g., image_0000). Falls back to None if not found.
-    """
-    for img_meta in sfm_scene.images:
-        if img_meta.image_id == image_id:
-            image_path = pathlib.Path(img_meta.image_path)
-            if not image_path.is_absolute():
-                image_path = scene_path / image_path
-            img_bgr = cv2.imread(str(image_path))
-            if img_bgr is None:
-                logger.warning(f"Failed to read image: {image_path}")
-                return None, image_path
-            return cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB), image_path
-
-    logger.warning(f"Image with id {image_id} not found in scene for visualization")
-    return None, None
+def load_rgb_image(image_path: pathlib.Path, logger: logging.Logger) -> np.ndarray | None:
+    """Load an image file as RGB, or return None if it can't be read."""
+    img_bgr = cv2.imread(str(image_path))
+    if img_bgr is None:
+        logger.warning(f"Failed to read image: {image_path}")
+        return None
+    return cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
 
 
 @dataclass
@@ -588,7 +528,8 @@ class EvaluationConfig:
     )
 
     # Rendering resolution
-    eval_downsample: int = 1  # Downsample factor for evaluation rendering (e.g., 4 for SAGA-style)
+    render_downsample: int = 2  # Render at the scene's image size divided by this (match the segmentation training downsample)
+    eval_downsample: int = 1  # Further downsample factor for evaluation rendering (e.g., 4 for SAGA-style)
 
     # Negative scribble configuration
     use_negative_scribbles: bool = False  # Whether to use negative scribbles to suppress false positives
@@ -641,29 +582,31 @@ def run_nvos_evaluation(
     ref_images_dir = labels_dir / "reference_image" / mask_dir_name
     scene_path = scenes_dir / scene_dir_name
 
-    reconstruction_path = config.results_root / "reconstructions" / f"{scene_dir_name}.ply"
-    segmentation_path = config.results_root / "segmentations" / f"{scene_dir_name}_segmentation.pt"
+    segmentation_path = config.results_root / "segmentations" / f"{scene_dir_name}.garfvdb"
 
     # Validate paths
     if not scene_path.exists():
         logger.error(f"Scene path not found: {scene_path}")
         return None
-    if not reconstruction_path.exists():
-        logger.error(f"Reconstruction not found: {reconstruction_path}")
-        return None
     if not segmentation_path.exists():
-        logger.error(f"Segmentation checkpoint not found: {segmentation_path}")
+        logger.error(f"GARfVDB bundle not found: {segmentation_path}")
         return None
 
     device = torch.device(config.device)
 
-    # Load segmentation runner (includes model and SfmScene with correct transforms)
-    logger.info(f"Loading segmentation model from {segmentation_path}")
-    runner = load_segmentation_runner(segmentation_path, reconstruction_path, device, logger)
-    model = runner.model
-    sfm_scene = runner.sfm_scene
-    max_scale = model.max_grouping_scale
-    model.eval()
+    # The bundle holds the feature field, the Gaussians it was trained with, and the
+    # reconstruction metadata (cameras in the normalized scene frame).
+    logger.info(f"Loading GARfVDB bundle from {segmentation_path}")
+    bundle = GARfVDB.load(segmentation_path, device=device)
+    gaussians = bundle.gaussians
+    recon_metadata = bundle.reconstruction_metadata
+    max_scale = bundle.max_grouping_scale
+    logger.info(f"Loaded {gaussians.num_gaussians:,} Gaussians, max grouping scale {max_scale:.4f}")
+
+    def render_features(c2w: torch.Tensor, K: torch.Tensor, width: int, height: int, scale: float) -> torch.Tensor:
+        # np.arange can step a hair past max_scale, which render_features rejects
+        feats, _ = bundle.render_features(c2w, K, (width, height), min(float(scale), max_scale))
+        return feats[0]  # [H, W, F]
 
     # Get click points (this is on the reference image)
     # Can come from scribbles (single/multi point) or input points file (multiple points)
@@ -724,19 +667,34 @@ def run_nvos_evaluation(
     gt_height, gt_width = gt_mask.shape
     logger.info(f"Ground truth mask shape: {gt_width}x{gt_height}")
 
-    # Get image IDs from the original COLMAP scene (before transforms renamed files)
-    ref_image_id_num = get_image_id_from_original_scene(scene_path, ref_image_id, logger)
-    if ref_image_id_num is None:
-        logger.error(f"Could not find image_id for reference image {ref_image_id}")
+    # Find the reference and test images in the original COLMAP scene. Their image_ids index
+    # the reconstruction's cameras, and the files on disk give the full image size.
+    original_scene = SfmScene.from_colmap(scene_path)
+    ref_scene_image = find_original_image(original_scene, ref_image_id, logger)
+    if ref_scene_image is None:
+        logger.error(f"Could not find reference image {ref_image_id} in {scene_path}")
+        return None
+    test_scene_image = find_original_image(original_scene, gt_image_id, logger)
+    if test_scene_image is None:
+        logger.error(f"Could not find test image {gt_image_id} in {scene_path}")
+        return None
+    ref_image_id_num = ref_scene_image.image_id
+    test_image_id_num = test_scene_image.image_id
+    ref_scene_rgb = load_rgb_image(pathlib.Path(ref_scene_image.image_path), logger)
+    test_img = load_rgb_image(pathlib.Path(test_scene_image.image_path), logger)
+    if ref_scene_rgb is None or test_img is None:
+        logger.error("Could not read the reference or test image from the scene")
         return None
 
-    test_image_id_num = get_image_id_from_original_scene(scene_path, gt_image_id, logger)
-    if test_image_id_num is None:
-        logger.error(f"Could not find image_id for test image {gt_image_id}")
-        return None
+    def render_size(rgb: np.ndarray) -> tuple[int, int]:
+        # Same sizing as DownsampleImages
+        h, w = rgb.shape[:2]
+        return int(w / config.render_downsample), int(h / config.render_downsample)
 
     # Find camera for the REFERENCE image (where the click/scribble is)
-    ref_camera_info = find_camera_for_image_by_id(sfm_scene, ref_image_id_num, logger)
+    ref_camera_info = camera_from_reconstruction_metadata(
+        recon_metadata, ref_image_id_num, *render_size(ref_scene_rgb), logger
+    )
     if ref_camera_info is None:
         logger.error(f"Could not find camera for reference image {ref_image_id} (id={ref_image_id_num})")
         return None
@@ -747,7 +705,9 @@ def run_nvos_evaluation(
     logger.debug(f"Reference camera K:\n{ref_K}")
 
     # Find camera for the TEST image (where the GT mask is)
-    test_camera_info = find_camera_for_image_by_id(sfm_scene, test_image_id_num, logger)
+    test_camera_info = camera_from_reconstruction_metadata(
+        recon_metadata, test_image_id_num, *render_size(test_img), logger
+    )
     if test_camera_info is None:
         logger.error(f"Could not find camera for test image {gt_image_id} (id={test_image_id_num})")
         return None
@@ -839,27 +799,9 @@ def run_nvos_evaluation(
     test_c2w = test_c2w.unsqueeze(0).to(device)
     test_K = test_K.unsqueeze(0).to(device)
 
-    ref_model_input = GARfVDBInput(
-        intrinsics=ref_K,
-        projection=ref_K,
-        camera_to_world=ref_c2w,
-        world_to_camera=torch.linalg.inv(ref_c2w).contiguous(),
-        image_w=[ref_img_w],
-        image_h=[ref_img_h],
-    )
-
-    test_model_input = GARfVDBInput(
-        intrinsics=test_K,
-        projection=test_K,
-        camera_to_world=test_c2w,
-        world_to_camera=torch.linalg.inv(test_c2w).contiguous(),
-        image_w=[test_img_w],
-        image_h=[test_img_h],
-    )
-
     # Mine masks at different scales to find best IoU
     # Per GARField paper: mine masks at 0.05 increments, threshold at 0.9
-    scale_increment = max_scale.item() / config.num_scale_samples
+    scale_increment = max_scale / config.num_scale_samples
 
     best_iou = 0.0
     best_acc = 0.0
@@ -867,11 +809,11 @@ def run_nvos_evaluation(
     best_mask = None
     best_per_point_scales: list[float] = []
 
-    scale_range = np.arange(scale_increment, max_scale.item() + scale_increment, scale_increment)
+    scale_range = np.arange(scale_increment, max_scale + scale_increment, scale_increment)
     num_scales = len(scale_range)
     num_points = len(click_points_scaled)
 
-    logger.info(f"Mining {num_scales} scales from {scale_increment:.4f} to {max_scale.item():.4f}")
+    logger.info(f"Mining {num_scales} scales from {scale_increment:.4f} to {max_scale:.4f}")
 
     # Memory-efficient approach: store masks on CPU as packed bits
     # Only move to GPU in small batches for IoU computation
@@ -884,12 +826,10 @@ def run_nvos_evaluation(
     ):
         with torch.no_grad():
             # Get features from REFERENCE view (to extract query features at click points)
-            ref_feats, _ = model.get_mask_output(ref_model_input, scale=float(curr_scale))
-            ref_feats = ref_feats[0]  # Remove batch dimension [H, W, F]
+            ref_feats = render_features(ref_c2w, ref_K, ref_img_w, ref_img_h, curr_scale)
 
             # Get features from TEST view (novel view where GT mask is)
-            test_feats, _ = model.get_mask_output(test_model_input, scale=float(curr_scale))
-            test_feats = test_feats[0]  # Remove batch dimension [H, W, F]
+            test_feats = render_features(test_c2w, test_K, test_img_w, test_img_h, curr_scale)
 
             # Pre-compute max negative affinity if using negative scribbles
             max_neg_affinity = None
@@ -1066,10 +1006,8 @@ def run_nvos_evaluation(
     with torch.no_grad():
         for scale_idx in unique_scales:
             curr_scale = scale_range[scale_idx]
-            ref_feats, _ = model.get_mask_output(ref_model_input, scale=float(curr_scale))
-            ref_feats = ref_feats[0]
-            test_feats, _ = model.get_mask_output(test_model_input, scale=float(curr_scale))
-            test_feats = test_feats[0]
+            ref_feats = render_features(ref_c2w, ref_K, ref_img_w, ref_img_h, curr_scale)
+            test_feats = render_features(test_c2w, test_K, test_img_w, test_img_h, curr_scale)
 
             for point_idx, (cx, cy) in enumerate(click_points_scaled):
                 if best_affinity_scales[point_idx] == scale_idx:
@@ -1120,9 +1058,8 @@ def run_nvos_evaluation(
             logger.warning(f"Failed to read reference image from labels: {ref_img_path}")
 
     if ref_img is None:
-        ref_img, ref_img_loaded_from = load_scene_image_by_id(sfm_scene, ref_image_id_num, scene_path, logger)
-        if ref_img is not None and ref_img_loaded_from is not None:
-            logger.info(f"Loaded reference image from scene: {ref_img_loaded_from} shape={ref_img.shape}")
+        ref_img, ref_img_loaded_from = ref_scene_rgb, pathlib.Path(ref_scene_image.image_path)
+        logger.info(f"Using reference image from scene: {ref_img_loaded_from} shape={ref_img.shape}")
 
     # Final fallback to zeros
     if ref_img is None:
@@ -1135,17 +1072,9 @@ def run_nvos_evaluation(
         ref_orig_height, ref_orig_width = ref_img.shape[:2]
         logger.info(f"Reference image final size: {ref_orig_width}x{ref_orig_height}")
 
-    # Load the test image for visualization (where GT mask is)
-    test_img, test_img_path = load_scene_image_by_id(sfm_scene, test_image_id_num, scene_path, logger)
-    if test_img is not None and test_img_path is not None:
-        logger.debug(f"Loaded test image from {test_img_path}: {test_img.shape}")
-    else:
-        logger.warning("Test image not found in scene, using placeholder")
-        test_img = np.zeros((gt_height, gt_width, 3), dtype=np.uint8)
-
     # Also render reference view at model resolution to show where click is sampled
     with torch.no_grad():
-        ref_render, ref_alpha = model.gs_model.render_images(
+        ref_render, ref_alpha = gaussians.render_images(
             image_width=ref_img_w,
             image_height=ref_img_h,
             world_to_camera_matrices=torch.linalg.inv(ref_c2w).contiguous(),
@@ -1172,7 +1101,7 @@ def run_nvos_evaluation(
         pixel_coords = fvdb.JaggedTensor([all_pixels_yx])  # Single camera, N pixels
 
         # Get the top contributing Gaussian ID at each click point
-        ids, _ = model.gs_model.sparse_render_contributing_gaussian_ids(
+        ids, _ = gaussians.sparse_render_contributing_gaussian_ids(
             pixels_to_render=pixel_coords,
             top_k_contributors=1,
             world_to_camera_matrices=torch.linalg.inv(ref_c2w).contiguous(),
@@ -1198,9 +1127,9 @@ def run_nvos_evaluation(
                 # 1D tensor: index directly (top_k=1, so each element is one pixel's result)
                 g_id = int(ids_data[i].item()) if i < len(ids_data) else -1
 
-            if g_id >= 0 and g_id < model.gs_model.means.shape[0]:
+            if g_id >= 0 and g_id < gaussians.means.shape[0]:
                 # Get the 3D world position of this Gaussian
-                world_pt = model.gs_model.means[g_id]  # [3]
+                world_pt = gaussians.means[g_id]  # [3]
 
                 # Transform to test camera space: p_cam = w2c @ [p_world, 1]
                 world_pt_h = torch.cat([world_pt, torch.ones(1, device=device)])  # [4]
@@ -1424,7 +1353,7 @@ def main():
         "--results-root",
         type=pathlib.Path,
         default=pathlib.Path("nvos_results"),
-        help="Directory containing trained models (reconstructions/ and segmentations/)",
+        help="Directory containing the GARfVDB bundles (segmentations/<scene>.garfvdb)",
     )
     parser.add_argument(
         "--output-dir",
@@ -1470,6 +1399,13 @@ def main():
         type=pathlib.Path,
         default=pathlib.Path(__file__).parent / "saga_v2_input_points.json",
         help="JSON file containing input points for each scene (only used with --input-mode points)",
+    )
+    parser.add_argument(
+        "--render-downsample",
+        type=int,
+        default=2,
+        help="Render features at the scene's image size divided by this. Match the image downsample "
+        "factor the segmentation was trained with (run_nvos_pipeline.py uses 2).",
     )
     parser.add_argument(
         "--eval-downsample",
@@ -1547,6 +1483,7 @@ def main():
         verbose=args.verbose,
         input_mode=args.input_mode,
         input_points_file=args.input_points_file,
+        render_downsample=args.render_downsample,
         eval_downsample=args.eval_downsample,
         use_negative_scribbles=args.use_negative_scribbles,
         negative_weight=args.negative_weight,
@@ -1576,11 +1513,11 @@ def main():
         # Find all scenes with available checkpoints
         segmentations_dir = config.results_root / "segmentations"
         if segmentations_dir.exists():
-            available_checkpoints = list(segmentations_dir.glob("*_segmentation.pt"))
+            available_checkpoints = list(segmentations_dir.glob("*.garfvdb"))
             scenes_to_eval = []
             for ckpt in available_checkpoints:
-                # Extract scene dir name from checkpoint filename
-                scene_dir_name = ckpt.stem.replace("_segmentation", "")
+                # Extract scene dir name from the bundle name
+                scene_dir_name = ckpt.stem
                 # Find matching NVOS scene(s)
                 # Note: horns_undistort maps to both horns_center and horns_left
                 for scene_name, (dir_name, _, _, _) in NVOS_SCENE_INFO.items():
@@ -1641,6 +1578,7 @@ def main():
                         "affinity_threshold": config.affinity_threshold,
                         "input_mode": config.input_mode,
                         "input_points_file": str(config.input_points_file) if config.input_mode == "points" else None,
+                        "render_downsample": config.render_downsample,
                         "eval_downsample": config.eval_downsample,
                         "use_negative_scribbles": config.use_negative_scribbles,
                         "negative_mode": config.negative_mode if config.use_negative_scribbles else None,

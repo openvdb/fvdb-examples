@@ -5,24 +5,23 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "garfvdb"
 version = "0.0.1"
-description = "GARƒVDB: Gaussian Splatting with Scale-Conditioned Segmentation"
+description = "GARƒVDB clustering, segment export and NVOS evaluation for fvdb-reality-capture GARfVDB bundles"
 requires-python = ">=3.11"
 dependencies = [
+    "fvdb-core>=0.7.0",
+    "fvdb-reality-capture>=0.7.0",
+    "torch",
     "cuml",
-    "torch>=2.8.0",
-    "torchvision",
+    "cupy",
     "numpy",
-    "scikit-learn",
+    "scipy",
+    "scikit-image",
+    "matplotlib",
     "opencv-python",
+    "requests",
+    "huggingface_hub",
     "tqdm",
     "tyro",
-    "tensorboard",
-    "fvdb-core>=0.4.2,<0.5.0",
-    "nanovdb-editor>=0.0.24,<0.2.0",
-    "fvdb-reality-capture>=0.4.0<0.5.0",
-    "pycocotools",
-    "matplotlib",
-    "pillow",
 ]
 
 [tool.setuptools.packages.find]
